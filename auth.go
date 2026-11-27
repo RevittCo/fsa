@@ -1,10 +1,11 @@
 package fsa
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"math/rand"
+	"math/big"
 	"net/url"
-	"strconv"
 	"time"
 
 	"bytes"
@@ -22,6 +23,16 @@ type IAuthDb interface {
 	GetVerificationCode(email string) (code string, expiresAt time.Time, error error)
 	RemoveVerificationCode(email string) error
 }
+
+// VerificationCodeStore lets a shared store match and consume a code atomically.
+// Issue returns an identifier for revoking just that issuance if sending fails.
+type VerificationCodeStore interface {
+	Issue(ctx context.Context, email, code string, validFor time.Duration) (string, error)
+	Consume(ctx context.Context, email, code string) (bool, error)
+	Revoke(ctx context.Context, email, issuance string) error
+}
+
+var ErrVerificationCodeRateLimited = errors.New("wait before requesting another verification code")
 
 type IUserCreator interface {
 	CreateEmailVerifiedUserIfNotExists(ctx context.Context, email string) (id uuid.UUID, newUser bool, err error)
@@ -96,6 +107,14 @@ type Auth struct {
 	EmailTemplate *template.Template
 
 	Cfg *Config
+
+	codes VerificationCodeStore
+}
+
+func NewWithVerificationCodeStore(codes VerificationCodeStore, sender ICodeSender, uc IUserCreator, ev IEmailValidator, uiv IUserIdentityVerifier, et *template.Template, cfg *Config) *Auth {
+	auth := New(nil, sender, uc, ev, uiv, et, cfg)
+	auth.codes = codes
+	return auth
 }
 
 func New(db IAuthDb, sender ICodeSender, uc IUserCreator, ev IEmailValidator, uiv IUserIdentityVerifier, et *template.Template, cfg *Config) *Auth {
@@ -139,10 +158,16 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 		return fmt.Errorf("invalid return url query: %w", err)
 	}
 
-	code := generateCode()
-	expiresAt := time.Now().Add(a.Cfg.CodeValidityPeriod)
-
-	err = a.Db.StoreVerificationCode(email, code, expiresAt)
+	code, err := generateCode()
+	if err != nil {
+		return err
+	}
+	var issuance string
+	if a.codes != nil {
+		issuance, err = a.codes.Issue(ctx, email, code, a.Cfg.CodeValidityPeriod)
+	} else {
+		err = a.Db.StoreVerificationCode(email, code, time.Now().Add(a.Cfg.CodeValidityPeriod))
+	}
 	if err != nil {
 		return err
 	}
@@ -153,7 +178,14 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 	body := a.ParseTemplate(loginURL.String(), code)
 	err = a.Sender.Send(email, "Login Verification Code", body)
 	if err != nil {
-		removalErr := a.Db.RemoveVerificationCode(email)
+		var removalErr error
+		if a.codes != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			removalErr = a.codes.Revoke(cleanup, email, issuance)
+		} else {
+			removalErr = a.Db.RemoveVerificationCode(email)
+		}
 		if removalErr != nil {
 			return fmt.Errorf("failed to send code: %w; also failed to remove verification code: %v", err, removalErr)
 		}
@@ -164,15 +196,11 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 }
 
 func (a *Auth) LoginStep2ConfirmCode(ctx context.Context, email string, code string) (bool, *TokenResponse, error) {
-	dbCode, expiresAt, err := a.Db.GetVerificationCode(email)
+	matched, err := a.consumeCode(ctx, email, code)
 	if err != nil {
 		return false, nil, err
 	}
-
-	if code != dbCode {
-		return false, nil, nil
-	}
-	if expiresAt.Before(time.Now()) {
+	if !matched {
 		return false, nil, nil
 	}
 
@@ -199,6 +227,14 @@ func (a *Auth) LoginStep2ConfirmCode(ctx context.Context, email string, code str
 		RefreshToken: refreshToken,
 		AccessToken:  accessToken,
 	}, nil
+}
+
+func (a *Auth) consumeCode(ctx context.Context, email string, code string) (bool, error) {
+	if a.codes != nil {
+		return a.codes.Consume(ctx, email, code)
+	}
+	dbCode, expiresAt, err := a.Db.GetVerificationCode(email)
+	return code == dbCode && !expiresAt.Before(time.Now()), err
 }
 
 func (a *Auth) RefreshToken(ctx context.Context, rt string) (*TokenResponse, error) {
@@ -248,14 +284,12 @@ func (a *Auth) RefreshToken(ctx context.Context, rt string) (*TokenResponse, err
 	}, nil
 }
 
-func generateCode() string {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	var code string
-	for i := 0; i < 6; i++ {
-		code += strconv.Itoa(r.Intn(10))
+func generateCode() (string, error) {
+	number, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", fmt.Errorf("generate verification code: %w", err)
 	}
-	return code
+	return fmt.Sprintf("%06d", number.Int64()), nil
 }
 
 func createToken(claims map[string]interface{}, secret string, validityPeriod time.Duration) (*Token, error) {

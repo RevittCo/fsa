@@ -1,11 +1,12 @@
 package fsa
 
 import (
+	"errors"
 	"fmt"
-	"net/http"
-	"github.com/go-chi/chi/v5"
 	"github.com/didip/tollbooth/v7"
 	"github.com/didip/tollbooth_chi"
+	"github.com/go-chi/chi/v5"
+	"net/http"
 )
 
 type Handler struct {
@@ -65,6 +66,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := h.auth.LoginStep1SendVerificationCode(ctx, email, returnUrl)
+	if errors.Is(err, ErrVerificationCodeRateLimited) {
+		WriteErr(w, err, http.StatusTooManyRequests)
+		return
+	}
 	if err != nil {
 		WriteErr(w, err, http.StatusInternalServerError)
 		return

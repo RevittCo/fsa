@@ -9,6 +9,7 @@ Send email verification codes. Get JWT tokens.
 - Create a new instance of the authenticator
   - `New()` takes in a Config (defined in auth.go), a database connection (for code storage), a user creator, a mailer, and a Go Template - these should implement IAuthDb, IUserCreator, and ICodeSender
   - `NewWithMemDbAndDefaultTemplate()` takes in a Config, a user creator and a mailer, and uses an in-memory database, and the default template
+  - `NewWithVerificationCodeStore()` uses a shared store. Implement an atomic comparison and one-time consumption in `Consume`. Return a distinct issuance ID from `Issue` so `Revoke` can cancel a failed send while preserving any newer issue.
 - There is a chi middleware which can be wired up with the Config (call `NewAuthMiddleware`) to verify JWTs
 - `LoginStep1SendVerificationCode` sends a verification code to the passed email address
 - `LoginStep2ConfirmCode` takes in an email and a code, calls the CreatUserIfNotExists on IUserCreator, and returns a JWT if the code is accepted
