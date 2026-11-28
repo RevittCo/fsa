@@ -8,6 +8,7 @@ Send email verification codes. Get JWT tokens.
 
 - Create a new instance of the authenticator
   - `New()` takes in a Config (defined in auth.go), an `IAuthDb`, an `ICodeSender`, an `IUserCreator`, an `IEmailValidator`, an `IUserIdentityVerifier`, an `IRefreshTokenStore`, and an optional `*html/template.Template`.
+  - `NewWithVerificationCodeStore()` lets replicas share a login challenge store. The store atomically verifies and consumes a code and revokes a specific issuance if sending fails. Use a separate purpose for password reauthentication.
   - `NewWithMemDbAndDefaultTemplate()` takes a Config, an `ICodeSender`, and an `IUserCreator`, and wires sensible in-memory defaults for everything else.
 - The chi middleware can be wired up with the Config (call `NewChiMiddleware`) to verify JWTs from either the `Authorization` header or the `access_token` cookie.
 - `LoginStep1SendVerificationCode` sends a verification code to the passed email address.
