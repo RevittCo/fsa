@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"html/template"
 	"math/big"
@@ -23,6 +25,16 @@ type IAuthDb interface {
 	GetVerificationCode(email string) (code string, expiresAt time.Time, error error)
 	RemoveVerificationCode(email string) error
 }
+
+// VerificationCodeStore issues and atomically verifies one-time codes. Issue
+// returns an identifier so a failed send can revoke exactly that issuance.
+type VerificationCodeStore interface {
+	Issue(ctx context.Context, email, code string, validFor time.Duration) (string, error)
+	Consume(ctx context.Context, email, code string) (bool, error)
+	Revoke(ctx context.Context, email, issuance string) error
+}
+
+var ErrVerificationCodeRateLimited = errors.New("verification code reissue limited")
 
 type IUserCreator interface {
 	CreateEmailVerifiedUserIfNotExists(ctx context.Context, email string) (id uuid.UUID, newUser bool, err error)
@@ -168,6 +180,7 @@ type Auth struct {
 	Cfg *Config
 
 	emailLimiter *emailRateLimiter
+	sharedCodes  VerificationCodeStore
 }
 
 // New constructs an Auth. rts must not be nil — refresh-token rotation is a
@@ -192,6 +205,17 @@ func New(db IAuthDb, sender ICodeSender, uc IUserCreator, ev IEmailValidator, ui
 	if cfg != nil && cfg.LoginRateLimitPerEmailPerHour > 0 {
 		a.emailLimiter = newEmailRateLimiter(cfg.LoginRateLimitPerEmailPerHour, time.Hour)
 	}
+	return a
+}
+
+// NewWithVerificationCodeStore uses an atomic store shared by all API replicas.
+// Give it a store dedicated to login, separate from password reauthentication.
+func NewWithVerificationCodeStore(codes VerificationCodeStore, sender ICodeSender, uc IUserCreator, ev IEmailValidator, uiv IUserIdentityVerifier, rts IRefreshTokenStore, et *template.Template, cfg *Config) *Auth {
+	if codes == nil {
+		panic("fsa.NewWithVerificationCodeStore: VerificationCodeStore is required")
+	}
+	a := New(nil, sender, uc, ev, uiv, rts, et, cfg)
+	a.sharedCodes = codes
 	return a
 }
 
@@ -236,9 +260,12 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 	if err != nil {
 		return fmt.Errorf("generate code: %w", err)
 	}
-	expiresAt := time.Now().Add(a.Cfg.CodeValidityPeriod)
-
-	err = a.Db.StoreVerificationCode(email, code, expiresAt)
+	var issuance string
+	if a.sharedCodes != nil {
+		issuance, err = a.sharedCodes.Issue(ctx, email, code, a.Cfg.CodeValidityPeriod)
+	} else {
+		err = a.Db.StoreVerificationCode(email, code, time.Now().Add(a.Cfg.CodeValidityPeriod))
+	}
 	if err != nil {
 		return err
 	}
@@ -248,7 +275,14 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 	body := a.ParseTemplate(link, code)
 	err = a.Sender.Send(email, "Login Verification Code", body)
 	if err != nil {
-		removalErr := a.Db.RemoveVerificationCode(email)
+		var removalErr error
+		if a.sharedCodes != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			removalErr = a.sharedCodes.Revoke(cleanup, email, issuance)
+		} else {
+			removalErr = a.Db.RemoveVerificationCode(email)
+		}
 		if removalErr != nil {
 			return fmt.Errorf("failed to send code: %w; also failed to remove verification code: %v", err, removalErr)
 		}
@@ -258,16 +292,20 @@ func (a *Auth) LoginStep1SendVerificationCode(ctx context.Context, email, return
 	return nil
 }
 
+func (a *Auth) consumeCode(ctx context.Context, email, code string) (bool, error) {
+	if a.sharedCodes != nil {
+		return a.sharedCodes.Consume(ctx, email, code)
+	}
+	stored, expiresAt, err := a.Db.GetVerificationCode(email)
+	return stored != "" && subtle.ConstantTimeCompare([]byte(stored), []byte(code)) == 1 && !expiresAt.Before(time.Now()), err
+}
+
 func (a *Auth) LoginStep2ConfirmCode(ctx context.Context, email string, code string) (bool, *TokenResponse, error) {
-	dbCode, expiresAt, err := a.Db.GetVerificationCode(email)
+	matched, err := a.consumeCode(ctx, email, code)
 	if err != nil {
 		return false, nil, err
 	}
-
-	if code != dbCode {
-		return false, nil, nil
-	}
-	if expiresAt.Before(time.Now()) {
+	if !matched {
 		return false, nil, nil
 	}
 
